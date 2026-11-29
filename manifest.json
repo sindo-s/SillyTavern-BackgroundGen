@@ -6,8 +6,8 @@
     "js": "index.js",
     "css": "style.css",
     "author": "SAOCSB",
-    "version": "1.1.0",
-    "homePage": "https://github.com/SAOCSB/SillyTavern-BackgroundGen",
-    "minimum_client_version": "1.13.0",
-    "auto_update": true
+    "version": "1.2.0",
+    "homePage": "https://github.com/sindo-s/SillyTavern-BackgroundGen",
+    "minimum_client_version": "1.19.0",
+    "auto_update": false
 }

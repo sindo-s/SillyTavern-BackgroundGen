@@ -4,7 +4,14 @@
 
 > **English:** A SillyTavern extension that keeps generations running on the server when you close the tab, lock your phone or lose connection. When the page is alive it transparently resumes the stream from where it broke; if the page was closed, the finished reply is written into the chat the next time you open it — through SillyTavern's own post-processing pipeline (regex, reasoning parsing, `MESSAGE_RECEIVED` events, save). Requires the companion server plugin [SillyTavern-BackgroundGen-Server](https://github.com/SAOCSB/SillyTavern-BackgroundGen-Server).
 
-本仓库是**前端扩展**，必须配合服务端插件 [SillyTavern-BackgroundGen-Server](https://github.com/SAOCSB/SillyTavern-BackgroundGen-Server) 使用。
+本仓库是**前端扩展**，必须配合 [1.2.0 服务端插件](https://github.com/sindo-s/SillyTavern-BackgroundGen-Server) 使用。
+
+## 1.2.0 修复
+
+- 服务端核对聊天文件里的完成标记后才确认缓存。下载、解析或存盘失败时保留结果，可在「待处理的后台回复」点「刷新并重试」。对应上游 [#1](https://github.com/SAOCSB/SillyTavern-BackgroundGen/issues/1) 和 [#2](https://github.com/SAOCSB/SillyTavern-BackgroundGen/issues/2)。
+- 发消息后，出现「NAS 已接手生成」就可以关闭网页。服务器会在模型开始输出前确认接手。
+- 重开正在生成的聊天时先查看进度，完成后只下载一次完整结果。已存盘的回复可同步到其他页面。
+- 写入前核对任务归属和聊天。如果续写目标已经改动，界面会请你确认追加位置。
 
 ## 效果
 
@@ -20,29 +27,30 @@
 
 ## 安装
 
-在 SillyTavern **1.19.0** 上开发和测试，更早的版本没有测试过。
+此分支针对 SillyTavern **1.19.x**，回归测试使用 **1.19.1**。
 
 ### 1. 安装服务端插件
 
 ```bash
 cd SillyTavern/plugins
-git clone https://github.com/SAOCSB/SillyTavern-BackgroundGen-Server
+git clone https://github.com/sindo-s/SillyTavern-BackgroundGen-Server
 ```
 
 然后在 `config.yaml` 里打开服务端插件：
 
 ```yaml
 enableServerPlugins: true
+enableServerPluginsAutoUpdate: false
 ```
 
-**重启 SillyTavern**。启动日志里出现 `[bg-gen] v1.1.0 ready` 就说明插件加载成功。
+**重启 SillyTavern**。启动日志里出现 `[bg-gen] v1.2.0 ready` 就说明插件加载成功。
 
 ### 2. 安装本扩展
 
 在 SillyTavern 里打开 **扩展 → 安装扩展**，填入：
 
 ```
-https://github.com/SAOCSB/SillyTavern-BackgroundGen
+https://github.com/sindo-s/SillyTavern-BackgroundGen
 ```
 
 ### 3. 确认
@@ -79,6 +87,7 @@ https://github.com/SAOCSB/SillyTavern-BackgroundGen
 ## 已知限制
 
 - SillyTavern 重启时，正在生成的回复会中断（已经生成完、尚未写入的结果不受影响）。
+- 页面关闭期间，依赖浏览器执行的工具调用和后续生成轮次要等页面恢复。
 - 页面关闭期间，群聊的自动轮流发言只会完成当前这个角色；自动继续、自动滑动不会触发。
 - 生成的消息里会带一个很小的 `extra.bg_gen` 标记，用来识别半截回复，不会发给模型。
 

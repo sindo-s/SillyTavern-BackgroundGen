@@ -21,7 +21,7 @@ import { power_user } from '../../../power-user.js';
 import EventSourceStream from '../../../sse-stream.js';
 import { Popup, POPUP_TYPE, POPUP_RESULT } from '../../../popup.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const LOG = '[BG]';
 const MODULE = 'bgGen';
 const API = '/api/plugins/bg-gen';
@@ -34,7 +34,8 @@ const TARGETS = new Set([
 const CC_PATH = '/api/backends/chat-completions/generate';
 const MAIN_TYPES = new Set(['normal', 'regenerate', 'swipe', 'continue']);
 const SAVE_PATHS = new Set(['/api/chats/save', '/api/chats/group/save']);
-const ACK_FALLBACK_MS = 60_000;
+const SETTLE_DELAY_MS = 8_000;
+const HEAD_TIMEOUT_MS = 35_000;
 const DONE_GRACE_MS = 20_000;
 
 extension_settings[MODULE] ??= {};
@@ -60,6 +61,7 @@ let pageHidden = false;
 let replayNext = null;
 /** 本页已处理（写入 / 丢弃）的任务 */
 const settled = new Set();
+const acknowledging = new Map();
 /** 用户选了「以后再说」的任务：切换聊天后再问 */
 const deferred = new Set();
 let checking = false;
@@ -70,7 +72,7 @@ let lastJobs = [];
 /** 页面刚加载时聊天可能还没自动打开，先别提示「其他聊天有回复」 */
 let notifyReady = false;
 /** 本页的聊天内容已过期（回复已由别的页面写入）：在重新加载之前拦下本页的保存，免得旧内容覆盖新内容 */
-let saveQuarantineUntil = 0;
+let saveQuarantine = null;
 /** 每次切换聊天加一，用来区分「真的换了聊天」和加载过程中的短暂状态 */
 let chatEpoch = 0;
 
@@ -191,10 +193,10 @@ function fp(m) {
 }
 
 function fpMatch(m, f) {
-    if (!f) return true;
+    if (!f) return !m;
     if (!m) return false;
     if (!!m.is_user !== f.u || (m.name ?? '') !== f.n) return false;
-    return (f.d && m.send_date === f.d) || hash(m.mes) === f.h || (f.h0 !== null && Array.isArray(m.swipes) && hash(m.swipes[0]) === f.h0);
+    return (!f.d || m.send_date === f.d) && hash(m.mes) === f.h;
 }
 
 function currentChatRef() {
@@ -212,7 +214,7 @@ function currentChatRef() {
 function sameChat(ref) {
     const cur = currentChatRef();
     if (!cur || !ref) return false;
-    return cur.id === ref.id && (cur.group || null) === (ref.group || null) && (ref.group ? true : cur.avatar === ref.avatar);
+    return String(cur.id) === String(ref.id) && String(cur.group || '') === String(ref.group || '') && (ref.group ? true : cur.avatar === ref.avatar);
 }
 
 // ------------------------------------------------------------------ meta (what is this request?)
@@ -227,7 +229,7 @@ function buildMeta(path, payload) {
         api: isCC ? 'openai' : (ST.main_api || ''),
         source: isCC ? payload.chat_completion_source : null,
         textgenType: Textgen.textgenerationwebui_settings?.type ?? null,
-        stream: !!payload.stream,
+        stream: !!(payload.stream ?? payload.streaming),
         type: isCC ? (payload.type || 'normal') : (mainGen?.type || 'quiet'),
         multiSwipe: isCC && Number(payload.n) > 1,
         createdAt: Date.now(),
@@ -281,6 +283,7 @@ function buildMeta(path, payload) {
         prev: fp(prev),
         prev2: fp(chat[index - 2]),
         target: (type === 'swipe' || type === 'continue') ? fp(target) : null,
+        swipeCount: type === 'swipe' ? (target?.swipes?.length ?? 0) : null,
         orig: type === 'continue' ? String(target?.mes ?? '') : null,
         base: type === 'continue' ? continueBase(target, sp) : null,
         replaced: type === 'regenerate' ? gen.replaced : null,
@@ -345,22 +348,26 @@ class RelayJob {
         this.payload = payload;
         this.meta = meta;
         this.signal = init.signal || null;
+        this.processor = meta.stream ? ST.streamingProcessor : null;
         this.state = 'starting'; // starting | streaming | finished | stopped | detached | lost | failed
         this.received = 0;
         this.reader = null;
         this.conn = null;
         this.ctrl = null;
         this.head = null;
-        this.everConnected = false;
         this.accepted = false;
         this.statusFailures = 0;
         this.lastDataAt = Date.now();
         this.watchdog = null;
         this.unloadTimer = null;
+        this.settleTimer = null;
         this.tagged = false;
         this.messageIndex = -1;
+        this.finalSeen = false;
+        this.fullResult = false;
         this.doneMarked = false;
-        this.acked = false;
+        this.epoch = chatEpoch;
+        this.abortListener = () => this.onSignalAbort();
     }
 
     reqHeaders() {
@@ -374,17 +381,17 @@ class RelayJob {
 
     async start() {
         if (this.signal?.aborted) throw abortError();
-        this.signal?.addEventListener('abort', () => this.onSignalAbort(), { once: true });
+        this.signal?.addEventListener('abort', this.abortListener, { once: true });
         activeJobs.set(this.id, this);
         let res;
         try {
             res = await this.open(true);
         } catch (error) {
-            activeJobs.delete(this.id);
+            this.release();
             throw error;
         }
         if (res === 'fallback') {
-            activeJobs.delete(this.id);
+            this.release();
             return nativeFetch(this.path, this.init);
         }
         const status = Number(res.headers.get('X-BG-Status')) || 200;
@@ -398,7 +405,7 @@ class RelayJob {
         const body = nullBody ? null : new ReadableStream({
             start: (c) => { this.ctrl = c; },
             pull: (c) => this.pull(c),
-            cancel: () => this.stop(),
+            cancel: () => this.detach(),
         }, { highWaterMark: 0 });
         if (nullBody) this.drainQuietly();
         const headers = new Headers();
@@ -412,57 +419,75 @@ class RelayJob {
             if (this.state === 'stopped' || this.state === 'detached') throw abortError();
             const ac = new AbortController();
             this.conn = ac;
+            const timer = setTimeout(() => ac.abort(), HEAD_TIMEOUT_MS);
             try {
-                const startJob = () => nativeFetch(`${API}/start`, {
-                    method: 'POST',
+                if (initial && !this.accepted && attempt > 0) {
+                    // A lost acceptance response doesn't require sending the prompt again.
+                    const status = await this.fetchStatus(2000);
+                    if (status && status.state !== 'gone') {
+                        if (status.owner !== clientId || status.acked) throw new LostError();
+                        this.markAccepted();
+                    }
+                }
+                if (!this.accepted) {
+                    const receipt = await nativeFetch(`${API}/start`, {
+                        method: 'POST',
+                        headers: this.reqHeaders(),
+                        body: JSON.stringify({ id: this.id, target: this.path, meta: this.meta, payload: this.payload }),
+                        signal: ac.signal,
+                        cache: 'no-store',
+                    });
+                    void receipt.body?.cancel().catch(() => {});
+                    if ([404, 405, 501].includes(receipt.status)) {
+                        pluginState = 'missing';
+                        renderStatus();
+                        return 'fallback';
+                    }
+                    this.requireValidResponse(receipt);
+                    if (receipt.status !== 202 || receipt.headers.get('X-BG-Job') !== this.id) throw new Error('missing relay receipt');
+                    this.markAccepted();
+                }
+                if (this.state === 'stopped' || this.state === 'detached') throw abortError();
+                const res = await nativeFetch(`${API}/stream/${this.id}?offset=${this.received}&client=${clientId}`, {
                     headers: this.reqHeaders(),
-                    body: JSON.stringify({ id: this.id, target: this.path, meta: this.meta, payload: this.payload }),
                     signal: ac.signal,
                     cache: 'no-store',
                 });
-                const resume = () => nativeFetch(`${API}/stream/${this.id}?offset=${this.received}&client=${clientId}`, {
-                    headers: this.reqHeaders(),
-                    signal: ac.signal,
-                    cache: 'no-store',
-                });
-                let res;
-                if (initial && attempt > 0) {
-                    // 首次请求失败（断网、网关超时等）：任务可能已经在服务器上跑了，先尝试接上，免得重复上传整个请求
-                    res = await resume();
-                    if (res.status === 404) res = await startJob();
-                } else {
-                    res = initial ? await startJob() : await resume();
-                }
-                if (res.ok && res.headers.get('X-BG-Job')) {
-                    this.everConnected = true;
-                    return res;
-                }
-                if (initial && !this.everConnected && [404, 405, 501].includes(res.status)) {
-                    pluginState = 'missing';
-                    renderStatus();
-                    return 'fallback';
-                }
-                if (res.status === 409) throw new LostError();
-                if (!initial && res.status === 404) throw fatal('后台任务已不存在（服务器可能重启过）');
-                if ([400, 401, 403, 413, 416].includes(res.status)) throw fatal(`后台生成中转返回 HTTP ${res.status}`);
-                // 其他（5xx、网关错误等）：稍后重试
+                if (this.state === 'stopped' || this.state === 'detached') throw abortError();
+                if (res.ok && res.headers.get('X-BG-Job') === this.id) return res;
+                void res.body?.cancel().catch(() => {});
+                if (res.status === 404) throw fatal('后台任务已不存在（服务器可能重启过）');
+                this.requireValidResponse(res);
             } catch (error) {
                 if (this.state === 'stopped' || this.state === 'detached') throw abortError();
                 if (error instanceof LostError || error?.bgFatal) throw error;
                 // 网络错误：重试
+            } finally {
+                clearTimeout(timer);
             }
-            if (initial && !this.everConnected && !this.accepted && Date.now() - started > 90_000) {
-                // 一直没连上：服务器已经收到任务时（非流式请求超过 Cloudflare 的 100 秒、手机切后台断网等）继续等，否则按网络错误处理
+            if (initial && !this.accepted && Date.now() - started > 90_000) {
                 const status = await this.fetchStatus();
                 if (this.state === 'stopped' || this.state === 'detached') throw abortError();
                 if (status?.state === 'gone') throw new TypeError('Failed to fetch');
-                if (status) this.accepted = true;
-                // 查询本身失败（网络还没恢复）：还不能下结论，多试几次再放弃。按次数而不是时间算，手机锁屏时计时器不走
+                if (status?.owner === clientId && !status.acked) this.markAccepted();
                 else if (++this.statusFailures >= 15) throw new TypeError('Failed to fetch');
             }
             if ((!initial || this.accepted) && Date.now() - this.lastDataAt > 30 * 60_000) throw fatal('网络长时间不可用。回复会在服务器上继续生成，回来后打开聊天即可看到。');
             await wake(Math.min(500 * 2 ** attempt, 8000));
         }
+    }
+
+    markAccepted() {
+        this.accepted = true;
+        this.payload = null;
+        if (this.meta.kind === 'main' && !pageHidden && sameChat(this.meta.chat)) {
+            toastr.info('NAS 已接手生成，可以关闭页面。', '后台生成', { timeOut: 3500, preventDuplicates: true });
+        }
+    }
+
+    requireValidResponse(res) {
+        if ([409, 410].includes(res.status)) throw new LostError();
+        if ([400, 401, 403, 413, 416, 429].includes(res.status)) throw fatal(`后台生成中转返回 HTTP ${res.status}`);
     }
 
     async pull(controller) {
@@ -498,9 +523,9 @@ class RelayJob {
         }
     }
 
-    async fetchStatus() {
+    async fetchStatus(timeout = 15_000) {
         try {
-            const res = await fetchWithTimeout(`${API}/status/${this.id}`, { headers: this.reqHeaders(), cache: 'no-store' });
+            const res = await fetchWithTimeout(`${API}/status/${this.id}`, { headers: this.reqHeaders(), cache: 'no-store' }, timeout);
             if (res.status === 404) return { state: 'gone', length: Infinity };
             return res.ok ? await res.json() : null;
         } catch {
@@ -537,54 +562,109 @@ class RelayJob {
     }
 
     complete(controller, status = null) {
+        if (this.state === 'finished') return;
         this.state = 'finished';
+        this.fullResult = status?.state === 'done' && this.head?.status < 400;
         this.stopWatchdog();
         try { controller.close(); } catch { /* ignore */ }
-        // 错误响应由页面像原版一样直接提示；正常响应但中途被截断 / 报错的，提示一下原因
         if (!(this.head?.status >= 400)) warnOutcome(this.id, status?.outcome);
-        // 辅助请求、或者错误响应（页面会像原版一样直接提示错误）：不需要事后补写
-        if (this.meta.kind !== 'main' || this.head?.status >= 400) {
-            this.ack();
+        if (this.meta.kind !== 'main') {
+            this.release();
+            void ackJob(this.id);
             return;
         }
-        setTimeout(() => this.ack(), ACK_FALLBACK_MS);
+        this.markDone();
+        this.scheduleSettle();
     }
 
     /** 给正在生成的消息打标记，便于页面意外关闭后识别「半截」消息 */
     tag(index) {
         const msg = ST.chat[index];
-        if (!msg) return;
+        if (!this.isCurrentReply(index) || !msg || msg.is_user || msg.is_system) return false;
         msg.extra ??= {};
         msg.extra.bg_gen = { id: this.id, done: false };
         this.tagged = true;
         this.messageIndex = index;
+        return true;
     }
 
-    /** SillyTavern 已经完整处理这条回复（MESSAGE_RECEIVED 已触发，文本是最终版本） */
+    isCurrentReply(index) {
+        return this.epoch === chatEpoch && sameChat(this.meta.chat) && index === this.meta.anchor?.index;
+    }
+
+    /** The final hook and complete response can arrive in either order. */
     markDone() {
+        if (!this.fullResult || !this.finalSeen || this.doneMarked || this.signal?.aborted || !this.isCurrentReply(this.messageIndex)) return;
         const msg = ST.chat[this.messageIndex];
-        if (msg?.extra?.bg_gen?.id === this.id) msg.extra.bg_gen.done = true;
+        if (msg?.extra?.bg_gen?.id !== this.id) return;
+        msg.extra.bg_gen.done = true;
+        safe(() => ST.syncMesToSwipe(this.messageIndex));
         this.doneMarked = true;
     }
 
-    ack() {
-        if (this.acked) return;
-        this.acked = true;
+    async seeFinal(index) {
+        if (!this.isCurrentReply(index) || this.signal?.aborted) return;
+        if (!this.tagged && !this.tag(index)) return;
+        if (this.messageIndex !== index) return;
+        this.finalSeen = true;
+        if (this.state === 'streaming') {
+            const status = await this.fetchStatus(1200);
+            if (this.state === 'streaming' && status?.state === 'done' && status.owner === clientId && this.received === status.length) {
+                this.complete(this.ctrl, status);
+            }
+        }
+        this.markDone();
+        if (activeJobs.has(this.id)) this.scheduleSettle();
+    }
+
+    release() {
+        clearTimeout(this.settleTimer);
+        clearTimeout(this.unloadTimer);
+        this.signal?.removeEventListener('abort', this.abortListener);
         activeJobs.delete(this.id);
-        api(`/ack/${this.id}`, { method: 'POST' }).catch(() => { /* ignore */ });
+    }
+
+    scheduleSettle() {
+        clearTimeout(this.settleTimer);
+        this.settleTimer = setTimeout(() => { void this.settle(); }, SETTLE_DELAY_MS);
+    }
+
+    async settle() {
+        if (!activeJobs.has(this.id)) return;
+        if (sameChat(this.meta.chat) && isGenerating()) {
+            this.scheduleSettle();
+            return;
+        }
+        if (this.state === 'streaming') {
+            const status = await this.fetchStatus();
+            if (!activeJobs.has(this.id)) return;
+            if (status?.state === 'done' && status.owner === clientId && this.received === status.length) {
+                this.complete(this.ctrl, status);
+            } else if (this.state === 'streaming') {
+                this.detach();
+                return;
+            }
+        }
+        if (this.doneMarked && await ackJob(this.id)) {
+            this.release();
+            return;
+        }
+        this.release();
+        scheduleCheck(0);
     }
 
     onSignalAbort() {
         if (this.state !== 'streaming' && this.state !== 'starting') return;
         setTimeout(() => {
             if (this.state !== 'streaming' && this.state !== 'starting') return;
-            if (Date.now() - lastBeforeUnload < 2000) {
+            if (pageHidden || Date.now() - lastBeforeUnload < 2000) {
                 // 页面正在关闭 / 刷新：服务器继续生成。若页面最终没关（取消了离开），转为后台任务稍后补写
                 clearTimeout(this.unloadTimer);
                 this.unloadTimer = setTimeout(() => { if (!pageHidden) this.detach(); }, 5000);
                 return;
             }
-            this.stop();
+            if (this.signal?.reason === 'Clicked stop button') this.stop();
+            else this.detach();
         }, 0);
     }
 
@@ -596,7 +676,8 @@ class RelayJob {
         try { this.conn?.abort(); } catch { /* ignore */ }
         api(`/abort/${this.id}`, { method: 'POST', keepalive: true }).catch(() => { /* ignore */ });
         try { this.ctrl?.error(abortError()); } catch { /* ignore */ }
-        activeJobs.delete(this.id);
+        this.release();
+        if (this.meta.kind === 'main') scheduleCheck(1000);
     }
 
     /** 页面里的 SillyTavern 已经不再接收（例如页面被冻结后恢复）：交给后台任务流程稍后补写 */
@@ -606,7 +687,7 @@ class RelayJob {
         this.stopWatchdog();
         try { this.conn?.abort(); } catch { /* ignore */ }
         try { this.ctrl?.error(abortError()); } catch { /* ignore */ }
-        activeJobs.delete(this.id);
+        this.release();
         if (this.meta.kind === 'main') {
             scheduleCheck(3000);
         } else {
@@ -620,9 +701,10 @@ class RelayJob {
         const main = this.meta.kind === 'main';
         console.info(LOG, 'job taken over by another page', this.id);
         // 这一页（比如锁屏后醒来的手机）的聊天已经过期：先挡住它的保存，再从服务器重新加载
-        if (main) saveQuarantineUntil = Date.now() + 15_000;
+        const quarantine = { ref: this.meta.chat, until: Date.now() + 15_000 };
+        if (main) saveQuarantine = quarantine;
         try { controller.error(new LostError()); } catch { /* ignore */ }
-        activeJobs.delete(this.id);
+        this.release();
         if (main) {
             toastr.info('这条回复已在另一个页面写入，正在同步…', '后台生成');
             const ref = this.meta.chat;
@@ -633,7 +715,7 @@ class RelayJob {
                 } catch (error) {
                     console.warn(LOG, 'reload failed', error);
                 } finally {
-                    saveQuarantineUntil = 0;
+                    if (saveQuarantine === quarantine) saveQuarantine = null;
                 }
             }, 600);
         }
@@ -643,7 +725,7 @@ class RelayJob {
         this.state = 'failed';
         this.stopWatchdog();
         try { controller.error(error); } catch { /* ignore */ }
-        activeJobs.delete(this.id);
+        this.release();
         if (this.meta.kind === 'main') scheduleCheck(15_000);
     }
 
@@ -651,7 +733,9 @@ class RelayJob {
         try { while (!(await this.reader.read()).done) { /* discard */ } } catch { /* ignore */ }
         this.state = 'finished';
         this.stopWatchdog();
-        this.ack();
+        this.release();
+        if (this.meta.kind === 'main') scheduleCheck(3000);
+        else void ackJob(this.id);
     }
 }
 
@@ -684,15 +768,15 @@ if (!window.__bgGenFetchInstalled) {
         try {
             const info = requestInfo(input, init);
             if (info) {
-                if (replayNext && info.path === replayNext.path) {
+                if (replayNext && info.path === replayNext.path && init?.signal === replayNext.signal) {
                     const replay = replayNext;
                     replayNext = null;
                     return Promise.resolve(replay.makeResponse());
                 }
                 if (SAVE_PATHS.has(info.path) && info.method === 'POST') {
-                    if (Date.now() < saveQuarantineUntil) {
+                    if (saveQuarantine && Date.now() < saveQuarantine.until && sameChat(saveQuarantine.ref)) {
                         console.info(LOG, 'skipped a stale chat save while reloading');
-                        return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+                        return Promise.resolve(new Response('{"error":"stale_background_chat"}', { status: 409, headers: { 'Content-Type': 'application/json' } }));
                     }
                     return nativeFetch.apply(window, arguments).then(res => {
                         if (res.ok) onChatSaved();
@@ -710,13 +794,15 @@ if (!window.__bgGenFetchInstalled) {
 
 function onChatSaved() {
     for (const job of activeJobs.values()) {
-        if (job.meta.kind === 'main' && job.doneMarked) job.ack();
+        if (job.meta.kind === 'main' && job.doneMarked) {
+            void ackJob(job.id).then(saved => { if (saved) job.release(); });
+        }
     }
 }
 
 // ------------------------------------------------------------------ parse cached results
 
-async function parseResult(meta, head, bytes) {
+async function parseResult(meta, head, bytes, { partial = false } = {}) {
     const text = new TextDecoder().decode(bytes);
     if (head.status >= 400) {
         let message = text.slice(0, 500);
@@ -727,7 +813,7 @@ async function parseResult(meta, head, bytes) {
         return { error: message || `HTTP ${head.status}` };
     }
     if (meta.api === 'openai') {
-        if (meta.stream) return parseOpenAIStream(meta, bytes);
+        if (meta.stream && !text.trimStart().startsWith('{')) return parseOpenAIStream(meta, bytes, partial);
         const data = JSON.parse(text);
         if (data?.error) return { error: data.error.message || JSON.stringify(data.error) };
         return {
@@ -745,30 +831,33 @@ async function parseResult(meta, head, bytes) {
     };
 }
 
-async function parseOpenAIStream(meta, bytes) {
-    const es = new EventSourceStream();
-    const writer = es.writable.getWriter();
-    writer.write(bytes).catch(() => { /* ignore */ });
-    writer.write(new TextEncoder().encode('\n\n')).catch(() => { /* ignore */ });
-    writer.close().catch(() => { /* ignore */ });
-    const reader = es.readable.getReader();
+async function parseOpenAIStream(meta, bytes, partial) {
+    const stream = new Blob(partial ? [bytes] : [bytes, '\n\n']).stream().pipeThrough(new EventSourceStream());
+    const reader = stream.getReader();
     const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
     let text = '';
     const swipes = [];
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const raw = value?.data;
-        if (raw === '[DONE]') break;
-        let parsed;
-        try { parsed = JSON.parse(raw); } catch { continue; }
-        if (parsed?.error) return { error: parsed.error.message || JSON.stringify(parsed.error) };
-        if (meta.multiSwipe && Array.isArray(parsed?.choices) && parsed.choices[0]?.index > 0) {
-            const i = parsed.choices[0].index - 1;
-            swipes[i] = (swipes[i] || '') + OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: false });
-        } else {
-            text += OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: meta.showThoughts });
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            const raw = value?.data;
+            if (done || raw === '[DONE]') break;
+            if (!raw) continue;
+            const parsed = JSON.parse(raw);
+            if (parsed?.error) {
+                if (text || state.reasoning || state.images.length) break;
+                return { error: parsed.error.message || JSON.stringify(parsed.error) };
+            }
+            if (meta.multiSwipe && Array.isArray(parsed?.choices) && parsed.choices[0]?.index > 0) {
+                const i = parsed.choices[0].index - 1;
+                swipes[i] = (swipes[i] || '') + OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: false });
+            } else {
+                text += OpenAI.getStreamingReply(parsed, state, { chatCompletionSource: meta.source, overrideShowThoughts: meta.showThoughts });
+            }
         }
+    } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
     }
     return { text, reasoning: state.reasoning || '', swipes: swipes.filter(x => typeof x === 'string'), images: state.images || [], signature: state.signature || null };
 }
@@ -779,12 +868,14 @@ async function replayStream(meta, bytes) {
         : meta.api === 'kobold' ? Kobold.generateKoboldWithStreaming
             : meta.api === 'novel' ? Novel.generateNovelWithStreaming : null;
     if (typeof fn !== 'function') return { error: `暂不支持在页面关闭后补写 ${meta.api} 的结果` };
+    const signal = new AbortController().signal;
     replayNext = {
         path: meta.path,
+        signal,
         makeResponse: () => new Response(new Blob([bytes]).stream(), { status: 200 }),
     };
     try {
-        const generator = await fn({}, new AbortController().signal);
+        const generator = await fn({}, signal);
         let last = null;
         for await (const item of generator()) last = item;
         return { text: last?.text ?? '', reasoning: last?.state?.reasoning ?? '', swipes: last?.swipes ?? [] };
@@ -795,9 +886,9 @@ async function replayStream(meta, bytes) {
 
 // ------------------------------------------------------------------ apply results (page was closed)
 
-function findTagged(id, from) {
+function findTagged(id) {
     const chat = ST.chat;
-    for (let i = chat.length - 1; i >= Math.max(0, from - 1); i--) {
+    for (let i = chat.length - 1; i >= 0; i--) {
         const m = chat[i];
         if (m?.extra?.bg_gen?.id === id) return { i, k: m.swipe_id ?? 0, where: 'mes', done: !!m.extra.bg_gen.done };
         if (Array.isArray(m?.swipe_info)) {
@@ -832,7 +923,7 @@ function reconcile(job) {
     const type = meta.type;
     const mode = type === 'swipe' ? 'swipe' : type === 'continue' ? 'continue' : 'normal';
     const conflict = reason => ({ action: 'conflict', mode, reason });
-    const tagged = findTagged(job.id, a.index ?? chat.length);
+    const tagged = findTagged(job.id);
     if (tagged?.done) return { action: 'already' };
     const fixes = [];
 
@@ -842,7 +933,7 @@ function reconcile(job) {
             if (tagged.i !== chat.length - 1) return conflict('这条回复之后已经有新消息');
             fixes.push(() => ST.deleteLastMessage());
             len -= 1;
-        } else if (type === 'regenerate' && len === a.index + 1 && fpMatch(chat[a.index], a.replaced)) {
+        } else if (type === 'regenerate' && a.replaced && len === a.index + 1 && fpMatch(chat[a.index], a.replaced)) {
             fixes.push(() => ST.deleteLastMessage());
             len -= 1;
         }
@@ -866,12 +957,14 @@ function reconcile(job) {
     if (chat.length !== t + 1 || !m || m.is_user) return conflict('目标消息已不是最后一条');
 
     if (mode === 'swipe') {
-        if (!Array.isArray(m.swipes) || !fpMatch(m, a.target)) return conflict('目标消息已变化');
+        if (!Array.isArray(m.swipes) || !a.target) return conflict('目标消息已变化');
         if (tagged && tagged.i === t) {
-            if (tagged.k !== m.swipes.length - 1) return conflict('目标消息的滑动记录已变化');
+            if (tagged.k !== m.swipes.length - 1 || a.swipeCount != null && m.swipes.length !== a.swipeCount + 1
+                || a.target.h0 != null && hash(m.swipes[0]) !== a.target.h0) return conflict('目标消息的滑动记录已变化');
             fixes.push(() => restoreSwipeState(m, m.swipes.length - 1));
-        } else if (m.swipe_id >= m.swipes.length) {
-            fixes.push(() => restoreSwipeState(m, m.swipes.length));
+        } else {
+            if (!fpMatch(m, a.target)) return conflict('目标消息已变化');
+            if (m.swipe_id >= m.swipes.length) fixes.push(() => restoreSwipeState(m, m.swipes.length));
         }
         return { action: 'apply', mode, fixes };
     }
@@ -879,7 +972,7 @@ function reconcile(job) {
     // continue：页面关闭前可能已经存了「原文 + 半截续写」，先恢复原文
     const orig = a.orig ?? '';
     const ours = tagged && tagged.i === t;
-    if (!ours && !fpMatch(m, a.target) && !(m.name === a.target?.n && String(m.mes).startsWith(orig))) return conflict('目标消息已变化');
+    if (!ours && !fpMatch(m, a.target)) return conflict('目标消息已变化');
     if (!String(m.mes).startsWith(orig.trimEnd())) return conflict('目标消息内容已被修改');
     fixes.push(() => {
         m.mes = orig;
@@ -894,20 +987,24 @@ async function withSpeaker(meta, fn) {
     if (chid < 0) return fn();
     const prevChid = ST.this_chid;
     const prevName = ST.name2;
+    const epoch = chatEpoch;
     ST.setCharacterId(chid);
     ST.setCharacterName(meta.speaker.name || ST.characters[chid].name);
     try {
         return await fn();
     } finally {
-        ST.setCharacterId(prevChid);
-        ST.setCharacterName(prevName);
+        if (epoch === chatEpoch && sameChat(meta.chat)) {
+            ST.setCharacterId(prevChid);
+            ST.setCharacterName(prevName);
+        }
     }
 }
 
 /** 走 SillyTavern 非流式生成的收尾流程（与 Generate() 的 onSuccess 一致） */
-async function finalizeInto(job, parsed, mode) {
+async function finalizeInto(job, parsed, mode, epoch) {
     const meta = job.meta;
     const isContinue = mode === 'continue';
+    const idx = mode === 'normal' ? ST.chat.length : ST.chat.length - 1;
     await withSpeaker(meta, async () => {
         let getMessage = String(parsed.text ?? '');
         let reasoningText = String(parsed.reasoning ?? '');
@@ -932,9 +1029,9 @@ async function finalizeInto(job, parsed, mode) {
         });
     });
 
-    const idx = ST.chat.length - 1;
+    if (epoch !== chatEpoch || !sameChat(meta.chat)) return false;
     const msg = ST.chat[idx];
-    if (!msg) return;
+    if (!msg || msg.is_user || msg.is_system) return false;
     msg.extra ??= {};
     msg.extra.bg_gen = { id: job.id, done: true };
     if (meta.genApi) msg.extra.api = meta.genApi;
@@ -946,77 +1043,115 @@ async function finalizeInto(job, parsed, mode) {
     safe(() => ST.syncMesToSwipe(idx));
     safe(() => ST.updateMessageBlock(idx, msg));
     await ST.saveChatConditional();
+    return ackJob(job.id);
 }
 
-async function fetchJobBytes(id) {
+async function fetchJobBytes(job) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 120_000);
     try {
-        const res = await nativeFetch(`${API}/stream/${id}?offset=0&client=${clientId}`, { headers: headersObject(), cache: 'no-store', signal: ac.signal });
-        if (res.status === 409) throw new LostError();
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const res = await nativeFetch(`${API}/stream/${job.id}?offset=0&client=${clientId}`, { headers: headersObject(), cache: 'no-store', signal: ac.signal });
+        if ([404, 409, 410].includes(res.status)) throw new LostError();
+        if (!res.ok || res.headers.get('X-BG-Job') !== job.id) throw new Error(`后台结果请求失败（HTTP ${res.status}）`);
         const head = {
             status: Number(res.headers.get('X-BG-Status')) || 200,
             contentType: safe(() => decodeURIComponent(res.headers.get('X-BG-Content-Type') || '')) || '',
         };
         const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength !== job.length) throw new Error('后台结果传输不完整');
         return { head, bytes };
     } finally {
         clearTimeout(timer);
     }
 }
 
-async function applyJob(job, { partial = null } = {}) {
+function claimJob(job) {
+    return api(`/claim/${job.id}`, { method: 'POST', body: { client: clientId } });
+}
+
+async function acceptSavedJob(job) {
+    if (sameChat(job.meta.chat) && !isGenerating() && !findTagged(job.id)?.done) {
+        // A different tab already saved the reply. Reload instead of writing from this tab's snapshot.
+        await ST.reloadCurrentChat?.();
+    }
+    return ackJob(job.id);
+}
+
+async function applyJob(job, alreadySaved = false) {
     const meta = job.meta;
+    if (alreadySaved) {
+        if (!await acceptSavedJob(job)) scheduleCheck(5000);
+        return;
+    }
+    const epoch = chatEpoch;
+    const here = () => epoch === chatEpoch && sameChat(meta.chat) && !isGenerating();
+    let downloaded;
+    try {
+        downloaded = await fetchJobBytes(job);
+    } catch (error) {
+        if (!(error instanceof LostError)) {
+            console.warn(LOG, 'could not download reply; will retry', error);
+            toastr.warning('暂时无法下载后台回复，稍后会自动重试。', '后台生成', { preventDuplicates: true });
+        }
+        scheduleCheck(5000);
+        return;
+    }
+
     let parsed;
     try {
-        if (partial) {
-            parsed = partial;
-        } else {
-            const { head, bytes } = await fetchJobBytes(job.id);
-            parsed = await parseResult(meta, head, bytes);
-        }
+        parsed = await parseResult(meta, downloaded.head, downloaded.bytes, { partial: job.state === 'aborted' });
     } catch (error) {
-        if (error instanceof LostError) return;
         console.warn(LOG, 'parse failed', error);
         parsed = { error: error.message };
     }
 
-    if (parsed.error) {
-        toastr.error(`「${meta.chat?.label ?? ''}」的后台生成失败：${parsed.error}`, '后台生成', { timeOut: 15000 });
-        await ackJob(job.id);
-        return;
-    }
-    if (!parsed.text && !parsed.reasoning) {
-        toastr.warning(`「${meta.chat?.label ?? ''}」的后台生成没有返回内容。`, '后台生成');
-        if (!partial) warnOutcome(job.id, job.outcome, meta.chat?.label);
-        await ackJob(job.id);
+    if (parsed.error || !(parsed.text || parsed.reasoning || parsed.images?.length || parsed.swipes?.length)) {
+        deferred.add(job.id);
+        const detail = parsed.error ? esc(String(parsed.error).slice(0, 500)) : '没有可补写的内容';
+        toastr.warning(`后台回复未能补写（${detail}）。缓存仍在，可在扩展面板重试或丢弃。`, '后台生成', { timeOut: 15000 });
+        warnOutcome(job.id, job.outcome, meta.chat?.label);
         return;
     }
 
-    if (!sameChat(meta.chat) || isGenerating()) {
+    if (!here()) {
         scheduleCheck(2000);
+        return;
+    }
+    const claim = await claimJob(job);
+    if (!claim.ok || !here()) {
+        scheduleCheck(5000);
+        return;
+    }
+    if (claim.data?.saved) {
+        if (!await acceptSavedJob(job)) scheduleCheck(5000);
         return;
     }
 
     const plan = reconcile(job);
     if (plan.action === 'already') {
-        await ackJob(job.id);
+        // A previous save may have failed silently. Retry it before asking the server for proof.
+        await ST.saveChatConditional();
+        if (!await ackJob(job.id)) scheduleCheck(5000);
         return;
     }
     if (plan.action === 'conflict') {
-        await resolveConflict(job, parsed, plan.reason);
+        await resolveConflict(job, parsed, plan.reason, epoch);
         return;
     }
-    for (const fix of plan.fixes) await fix();
-    await finalizeInto(job, parsed, plan.mode);
-    await ackJob(job.id);
+    for (const fix of plan.fixes) {
+        if (!here()) return;
+        await fix();
+    }
+    if (!here()) return;
+    if (!await finalizeInto(job, parsed, plan.mode, epoch)) {
+        scheduleCheck(5000);
+        return;
+    }
     if (settings.notify) toastr.success('页面关闭期间生成的回复已补上。', '后台生成', { timeOut: 3000 });
-    // 用户自己点了停止（partial）不算异常
-    if (!partial) warnOutcome(job.id, job.outcome, meta.chat?.label);
+    warnOutcome(job.id, job.outcome, meta.chat?.label);
 }
 
-async function resolveConflict(job, parsed, reason) {
+async function resolveConflict(job, parsed, reason, epoch) {
     deferred.add(job.id);
     const preview = String(parsed.text ?? '').slice(0, 1500);
     const html = `
@@ -1033,22 +1168,56 @@ async function resolveConflict(job, parsed, reason) {
     });
     const result = await popup.show();
     if (result === POPUP_RESULT.AFFIRMATIVE) {
-        if (!sameChat(job.meta.chat) || isGenerating()) {
+        const claim = await claimJob(job);
+        if (!claim.ok || epoch !== chatEpoch || !sameChat(job.meta.chat) || isGenerating()) {
             toastr.warning('当前不在该聊天或正在生成，稍后再试。', '后台生成');
             deferred.delete(job.id);
+            scheduleCheck(5000);
             return;
         }
-        await finalizeInto(job, parsed, 'normal');
-        await ackJob(job.id);
-        warnOutcome(job.id, job.outcome, job.meta.chat?.label);
+        deferred.delete(job.id);
+        const done = claim.data?.saved ? await acceptSavedJob(job) : await finalizeInto(job, parsed, 'normal', epoch);
+        if (done) warnOutcome(job.id, job.outcome, job.meta.chat?.label);
+        else scheduleCheck(5000);
     } else if (result === (POPUP_RESULT.CUSTOM1 ?? 1001)) {
-        await ackJob(job.id);
+        await discardJob(job.id);
     }
 }
 
-async function ackJob(id) {
+function recordSettled(id) {
     settled.add(id);
-    try { await api(`/ack/${id}`, { method: 'POST' }); } catch { /* ignore */ }
+    if (settled.size > 200) settled.delete(settled.values().next().value);
+    deferred.delete(id);
+    lastJobs = lastJobs.filter(job => job.id !== id);
+    renderJobs();
+}
+
+function ackJob(id) {
+    if (settled.has(id)) return Promise.resolve(true);
+    if (!acknowledging.has(id)) {
+        const attempt = api(`/ack/${id}`, { method: 'POST', body: { client: clientId } })
+            .then(res => {
+                if (!res.ok || !res.data?.ok) return false;
+                recordSettled(id);
+                return true;
+            })
+            .catch(() => false)
+            .finally(() => acknowledging.delete(id));
+        acknowledging.set(id, attempt);
+    }
+    return acknowledging.get(id);
+}
+
+async function discardJob(id) {
+    try {
+        const res = await api(`/discard/${id}`, { method: 'POST' });
+        if (res.ok || res.status === 404) {
+            recordSettled(id);
+            scheduleCheck(0);
+            return;
+        }
+    } catch { /* leave the result visible for another attempt */ }
+    toastr.warning('暂时无法丢弃后台回复，请重试。', '后台生成');
 }
 
 // ------------------------------------------------------------------ pending-job checks
@@ -1084,23 +1253,19 @@ async function checkPendingJobs() {
             }
             const attachedElsewhere = job.attached > 0 && job.owner !== clientId;
             if (job.state === 'running') {
-                if (attachedElsewhere) {
-                    watchElsewhere(job);
-                    break;
-                }
-                startReattach(job);
+                void watchJob(job, attachedElsewhere);
                 break;
             }
             if (attachedElsewhere && Date.now() - (job.finishedAt || 0) < DONE_GRACE_MS) {
                 again = 5000;
                 continue;
             }
-            const claim = await api(`/claim/${job.id}`, { method: 'POST', body: { client: clientId } });
+            const claim = await claimJob(job);
             if (!claim.ok) {
-                if (claim.status === 409) again = 5000;
+                if (claim.status !== 404 && claim.status !== 410) again = 5000;
                 continue;
             }
-            await applyJob(job);
+            await applyJob(job, claim.data?.saved === true);
         }
         notifyOtherChats();
     } catch (error) {
@@ -1137,166 +1302,67 @@ function blockKeys(event) {
     }
 }
 
-async function startReattach(job) {
-    const claim = await api(`/claim/${job.id}`, { method: 'POST', body: { client: clientId } });
-    if (!claim.ok) {
-        scheduleCheck(5000);
-        return;
-    }
-    const state = { id: job.id, job, received: 0, chunks: [], stopped: false, conn: null, text: '' };
+async function watchJob(job, elsewhere) {
+    if (reattach) return;
+    const ref = job.meta.chat;
+    const state = { id: job.id, job, detached: false, stopping: false, received: 0 };
     reattach = state;
-    console.info(LOG, 're-attaching to a running background job', job.id);
     safe(() => ST.deactivateSendButtons());
-    showIndicator(`${job.meta?.speaker?.name || job.meta?.chat?.label || ''} 的回复仍在后台生成…`);
+    showIndicator(elsewhere
+        ? '另一个页面正在接收这条回复，完成后自动显示…'
+        : '回复仍在后台生成…');
 
-    let head = { status: 200 };
-    const started = Date.now();
-    let lastData = Date.now();
-    // 和本页自己的请求一样：长时间没数据时检查一下连接是不是「假死」
-    const watchdog = setInterval(async () => {
-        if (state.stopped || Date.now() - lastData < 20_000) return;
-        const st = await api(`/status/${job.id}`).catch(() => null);
-        if (st?.data && (st.data.length > state.received || st.data.state !== 'running')) {
-            try { state.conn?.abort(); } catch { /* ignore */ }
-        }
-    }, 10_000);
+    let delay = 0;
+    let reload = false;
     try {
-        for (let attempt = 0; !state.stopped; attempt++) {
-            const ac = new AbortController();
-            state.conn = ac;
-            let res;
-            try {
-                res = await nativeFetch(`${API}/stream/${job.id}?offset=${state.received}&client=${clientId}`, { headers: headersObject(), signal: ac.signal, cache: 'no-store' });
-            } catch {
-                if (state.stopped) break;
-                await wake(Math.min(500 * 2 ** attempt, 8000));
-                continue;
-            }
-            if (res.status === 409 || res.status === 404) throw new LostError();
-            if (!res.ok) {
-                await wake(Math.min(500 * 2 ** attempt, 8000));
-                continue;
-            }
-            head = { status: Number(res.headers.get('X-BG-Status')) || 200 };
-            const reader = res.body.getReader();
-            try {
-                for (;;) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (value?.byteLength) {
-                        state.chunks.push(value);
-                        state.received += value.byteLength;
-                        lastData = Date.now();
-                        updateIndicator(state, started);
-                    }
-                }
-            } catch {
-                if (state.stopped) break;
-            }
-            if (state.stopped) break;
-            const status = await api(`/status/${job.id}`).catch(() => null);
-            if (status?.data && status.data.state !== 'running' && state.received >= status.data.length) {
-                job.finishedAt = status.data.finishedAt;
-                job.headAt = status.data.headAt;
-                job.outcome = status.data.outcome ?? null;
+        while (settings.enabled && !state.detached && sameChat(ref)) {
+            const status = await api('/status/' + job.id);
+            if (status.status === 404 || status.status === 410 || status.data?.acked) {
+                reload = elsewhere;
                 break;
             }
-            if (Date.now() - lastData > 30 * 60_000) throw new Error('网络长时间不可用');
-            await wake(1000);
-        }
-        clearInterval(watchdog);
-        hideIndicator();
-        reattach = null;
-        safe(() => ST.activateSendButtons());
-        const bytes = concatChunks(state.chunks);
-        if (state.stopped) {
-            // 用户点了停止：和原版一样保留已生成的部分
-            const parsed = await parseResult(job.meta, head, bytes).catch(e => ({ error: e.message }));
-            await applyJob(job, { partial: parsed.error ? { text: '', error: parsed.error } : parsed });
-        } else {
-            await applyJob(job);
+            if (!status.ok) {
+                delay = 5000;
+                break;
+            }
+            const current = status.data;
+            state.received = current.length;
+            updateIndicator(state, job.createdAt);
+            if (elsewhere) {
+                if (current.attached === 0 || (current.state !== 'running' && Date.now() - current.finishedAt > DONE_GRACE_MS)) break;
+            } else if (current.state !== 'running') {
+                break;
+            }
+            await wake(3000);
         }
     } catch (error) {
-        clearInterval(watchdog);
-        hideIndicator();
-        reattach = null;
-        safe(() => ST.activateSendButtons());
-        if (!(error instanceof LostError)) {
-            console.warn(LOG, 'reattach failed', error);
-            scheduleCheck(10_000);
-        }
-    }
-}
-
-/**
- * 这条回复正由另一个页面（另一台设备 / 另一个标签页）接收：本页先锁住发送，
- * 等那边写完后从服务器重新加载聊天，避免本页的旧内容覆盖那边的结果。
- * 如果那边中途消失了，就由本页接手。
- */
-async function watchElsewhere(job) {
-    if (reattach) return;
-    const state = { id: job.id, watching: true, stopped: false };
-    reattach = state;
-    console.info(LOG, 'another page is receiving this reply; watching', job.id);
-    const chatRef = job.meta?.chat;
-    const epoch = chatEpoch;
-    safe(() => ST.deactivateSendButtons());
-    showIndicator('另一个页面正在接收这条回复，完成后自动显示…');
-    let outcome = 'reload';
-    try {
-        for (;;) {
-            await wake(3000);
-            if (state.stopped) break;
-            if (chatEpoch !== epoch && !sameChat(chatRef)) {
-                outcome = 'none';
-                break;
-            }
-            const res = await api(`/status/${job.id}`).catch(() => null);
-            if (!res) continue;
-            if (res.status === 404 || res.data?.acked) break; // 那边已经写完并确认
-            if (!res.ok) continue;
-            const st = res.data;
-            const el = document.querySelector('#bggen_indicator .bggen-count');
-            if (el) el.textContent = `${(st.length / 1024).toFixed(1)} KB`;
-            const ownerGone = st.attached === 0 && st.owner !== clientId;
-            const doneLongAgo = st.state !== 'running' && Date.now() - (st.finishedAt || 0) > DONE_GRACE_MS;
-            if (ownerGone || doneLongAgo) {
-                outcome = 'takeover';
-                break;
-            }
-        }
+        console.warn(LOG, 'could not check background progress', error);
+        delay = 5000;
     } finally {
         hideIndicator();
         reattach = null;
-        safe(() => ST.activateSendButtons());
-    }
-    if (state.stopped) {
-        // 用户在本页点了停止：中止任务，稍后同步那边留下的部分内容
-        setTimeout(() => { if (sameChat(chatRef) && !isGenerating()) ST.reloadCurrentChat?.(); }, 2500);
-    } else if (outcome === 'reload') {
-        if (sameChat(chatRef) && !isGenerating()) await ST.reloadCurrentChat?.();
-    } else if (outcome === 'takeover') {
-        scheduleCheck(0);
+        // The watcher itself set data-generating. Only a real generator owns the lock now.
+        if (!ST.is_send_press && !ST.streamingProcessor) safe(() => ST.activateSendButtons());
+        if (reload && !state.detached && sameChat(ref) && !isGenerating()) {
+            try { await ST.reloadCurrentChat?.(); } catch (error) { console.warn(LOG, 'reload failed', error); }
+        }
+        scheduleCheck(delay);
     }
 }
 
-function stopReattach() {
-    if (!reattach || reattach.stopped) return;
-    reattach.stopped = true;
-    try { reattach.conn?.abort(); } catch { /* ignore */ }
-    api(`/abort/${reattach.id}`, { method: 'POST' }).catch(() => { /* ignore */ });
-    if (reattach.watching) wakeAll();
-}
-
-function concatChunks(chunks) {
-    const total = chunks.reduce((s, c) => s + c.byteLength, 0);
-    const out = new Uint8Array(total);
-    let pos = 0;
-    for (const c of chunks) {
-        out.set(c, pos);
-        pos += c.byteLength;
+async function stopReattach() {
+    const state = reattach;
+    if (!state || state.stopping) return;
+    state.stopping = true;
+    try {
+        const res = await api('/abort/' + state.id, { method: 'POST' });
+        if (!res.ok && res.status !== 404) throw new Error('HTTP ' + res.status);
+        wakeAll();
+    } catch {
+        toastr.warning('暂时无法停止后台生成，请重试。', '后台生成');
+    } finally {
+        state.stopping = false;
     }
-    return out;
 }
 
 function showIndicator(text) {
@@ -1346,7 +1412,7 @@ function renderJobs() {
         el.innerHTML = '<div class="bggen-muted">没有待处理的后台回复。</div>';
         return;
     }
-    const stateText = { running: '生成中', done: '已完成，待写入', error: '失败' };
+    const stateText = { running: '生成中', done: '已完成，待写入', error: '生成异常', aborted: '已停止，待写入' };
     el.innerHTML = lastJobs.map(j => `
         <div class="bggen-job" data-id="${esc(j.id)}">
             <div><b>${esc(j.meta?.chat?.label ?? '?')}</b> <span class="bggen-muted">${esc(j.meta?.type ?? '')} · ${new Date(j.createdAt).toLocaleString()}</span></div>
@@ -1356,10 +1422,7 @@ function renderJobs() {
     el.querySelectorAll('.bggen-discard').forEach(btn => btn.addEventListener('click', async (e) => {
         const id = e.target.closest('.bggen-job')?.dataset.id;
         if (!id || !confirm('确定丢弃这条后台生成的结果吗？')) return;
-        const job = lastJobs.find(j => j.id === id);
-        await api(job?.state === 'running' ? `/abort/${id}` : `/ack/${id}`, { method: 'POST' });
-        settled.add(id);
-        await checkPendingJobs();
+        await discardJob(id);
     }));
 }
 
@@ -1380,7 +1443,7 @@ function addSettingsPanel() {
                     <label class="checkbox_label"><input type="checkbox" id="bggen_warn_outcome"> 回复被截断 / 报错 / 被拦截时提示原因</label>
                     <h4>待处理的后台回复</h4>
                     <div id="bggen_jobs"></div>
-                    <div class="menu_button" id="bggen_refresh">刷新</div>
+                    <div class="menu_button" id="bggen_refresh">刷新并重试</div>
                     <div class="bggen-muted bggen-ver">v${VERSION}</div>
                 </div>
             </div>
@@ -1391,10 +1454,17 @@ function addSettingsPanel() {
     enabled.checked = !!settings.enabled;
     notify.checked = !!settings.notify;
     warn.checked = !!settings.warnOutcome;
-    enabled.addEventListener('change', () => { settings.enabled = enabled.checked; ST.saveSettingsDebounced(); });
+    enabled.addEventListener('change', () => {
+        settings.enabled = enabled.checked;
+        ST.saveSettingsDebounced();
+        if (settings.enabled) scheduleCheck(0);
+    });
     notify.addEventListener('change', () => { settings.notify = notify.checked; ST.saveSettingsDebounced(); });
     warn.addEventListener('change', () => { settings.warnOutcome = warn.checked; ST.saveSettingsDebounced(); });
-    document.getElementById('bggen_refresh').addEventListener('click', () => checkPendingJobs());
+    document.getElementById('bggen_refresh').addEventListener('click', () => {
+        deferred.clear();
+        scheduleCheck(0);
+    });
     renderStatus();
     renderJobs();
 }
@@ -1432,8 +1502,7 @@ function registerEvents() {
         const sp = ST.streamingProcessor;
         if (!sp || sp.messageId < 0) return;
         for (const job of activeJobs.values()) {
-            if (job.meta.kind === 'main' && job.meta.stream && !job.tagged && ['streaming', 'finished'].includes(job.state)) {
-                job.tag(sp.messageId);
+            if (job.meta.kind === 'main' && job.processor === sp && !job.tagged && ['streaming', 'finished'].includes(job.state) && job.tag(sp.messageId)) {
                 break;
             }
         }
@@ -1441,34 +1510,38 @@ function registerEvents() {
 
     // SillyTavern 收尾完成（文本已是最终版本）：标记完成，下一次保存后确认
     // 注意：SSE 读到 [DONE] 时 SillyTavern 就会收尾，此时我们的流可能还没关闭
-    eventSource.on(event_types.MESSAGE_RECEIVED, (rawIndex) => {
+    eventSource.on(event_types.MESSAGE_RECEIVED, async (rawIndex, type) => {
+        if (type === 'first_message') return;
         const index = Number(rawIndex);
         for (const job of activeJobs.values()) {
-            if (job.meta.kind !== 'main' || job.doneMarked) continue;
-            if (job.meta.stream) {
-                if (job.state !== 'streaming' && job.state !== 'finished') continue;
-                if (!job.tagged) {
-                    if (ST.streamingProcessor?.messageId !== index) continue;
-                    job.tag(index);
-                }
-                if (job.messageIndex !== index) continue;
-            } else {
-                if (job.state !== 'finished') continue;
-                if (!job.tagged) job.tag(index);
-            }
-            job.markDone();
+            if (job.meta.kind !== 'main' || job.finalSeen || !job.isCurrentReply(index)) continue;
+            if (job.state !== 'streaming' && job.state !== 'finished') continue;
+            if (job.meta.stream && !job.tagged && (job.processor !== ST.streamingProcessor || ST.streamingProcessor?.messageId !== index)) continue;
+            await job.seeFinal(index);
             break;
         }
     });
 
     eventSource.on(event_types.CHAT_CHANGED, () => {
         chatEpoch++;
+        mainGen = null;
+        lastPrepared = null;
+        if (reattach && !sameChat(reattach.job.meta.chat)) {
+            reattach.detached = true;
+            wakeAll();
+        }
         deferred.clear();
         setTimeout(() => { notifyReady = true; }, 3000);
         scheduleCheck(400);
     });
     eventSource.on(event_types.GENERATION_ENDED, () => { if (lastJobs.length) scheduleCheck(1500); });
-    eventSource.on(event_types.GENERATION_STOPPED, () => stopReattach());
+    eventSource.on(event_types.GENERATION_STOPPED, () => {
+        if (pageHidden || Date.now() - lastBeforeUnload < 2000) return;
+        for (const job of activeJobs.values()) {
+            if (job.meta.kind === 'main' && sameChat(job.meta.chat)) job.stop();
+        }
+        if (reattach && sameChat(reattach.job.meta.chat)) void stopReattach();
+    });
 
     window.addEventListener('beforeunload', () => { lastBeforeUnload = Date.now(); }, { capture: true });
     window.addEventListener('pagehide', () => { pageHidden = true; });
@@ -1492,6 +1565,8 @@ function registerEvents() {
     window.addEventListener('online', () => {
         wakeAll();
         for (const job of activeJobs.values()) job.nudge();
+        if (pluginState === 'missing') void detectPlugin().then(() => scheduleCheck(800));
+        else scheduleCheck(800);
     });
     document.addEventListener('keydown', blockKeys, { capture: true });
 }
@@ -1500,7 +1575,8 @@ async function detectPlugin() {
     for (let i = 0; i < 3; i++) {
         try {
             const res = await fetchWithTimeout(`${API}/health`, { headers: headersObject(), cache: 'no-store' }, 10_000);
-            if (res.ok && (await res.json())?.ok) {
+            const data = res.ok ? await res.json() : null;
+            if (data?.ok && data.protocol === 2) {
                 pluginState = 'ok';
                 renderStatus();
                 return;
@@ -1519,9 +1595,9 @@ jQuery(async () => {
         addSettingsPanel();
         await detectPlugin();
         if (pluginState === 'ok') scheduleCheck(1500);
-        // 兜底：已知有待处理的后台回复时，页面可见期间每 30 秒再查一次
+        // Also discover new jobs started by another tab after this page was loaded.
         setInterval(() => {
-            if (pluginState === 'ok' && lastJobs.length && document.visibilityState === 'visible' && !checking && !reattach) scheduleCheck(0);
+            if (pluginState === 'ok' && settings.enabled && document.visibilityState === 'visible' && !checking && !reattach) scheduleCheck(0);
         }, 30_000);
         setTimeout(() => { notifyReady = true; scheduleCheck(0); }, 10_000);
         console.info(`${LOG} v${VERSION} loaded, plugin: ${pluginState}`);
